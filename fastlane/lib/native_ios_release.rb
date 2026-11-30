@@ -169,9 +169,7 @@ module NativeIOSRelease
   end
 
   def prepare!
-    unless [ENV["NATIVE_RUN_RELEASE"], ENV["NATIVE_RUN_SCREENSHOTS"]].include?("true")
-      raise Error, "请至少选择打包上传或生成商店截图"
-    end
+    raise Error, "请选择打包并上传 TestFlight" unless ENV["NATIVE_RUN_RELEASE"] == "true"
 
     name = requested_branch
     with_source_ssh do |repo, git_env|
@@ -203,7 +201,7 @@ module NativeIOSRelease
     sha
   end
 
-  def checkout!(release: true)
+  def checkout!
     pin = ENV.fetch("NATIVE_SOURCE_SHA", "").strip
     name = pin.empty? ? requested_branch : validate_branch!(required("NATIVE_SOURCE_BRANCH"))
     branch_arguments = name ? ["--branch", name] : []
@@ -220,23 +218,12 @@ module NativeIOSRelease
       git!("checkout", "-B", actual, pin, error: "无法检出固定源码提交")
     end
     puts "源码 #{actual} @ #{git!('rev-parse', 'HEAD')}"
-    release ? project : screenshot_project
-  end
-
-  def screenshot_project
-    config = YAML.safe_load_file(File.join(source_dir, CONFIG_PATH))
-    unless config.is_a?(Hash) && %w[project scheme].all? { |key| config[key].is_a?(String) && !config[key].strip.empty? }
-      raise Error, "#{CONFIG_PATH} 须配置截图用的 project 和 scheme"
-    end
-    validate_project_path!(source_dir, config.fetch("project"))
-    config.slice("project", "scheme")
-  rescue Errno::ENOENT, Psych::Exception
-    raise Error, "无法读取截图项目配置", cause: nil
+    project
   end
 
   def private_artifact_dir(kind, home: Dir.home, env: ENV)
     identifiers = %w[GITHUB_RUN_ID GITHUB_RUN_ATTEMPT].map { |name| required(name, env: env) }
-    unless %w[release screenshots].include?(kind) && identifiers.all? { |id| id.match?(/\A[1-9][0-9]*\z/) }
+    unless kind == "release" && identifiers.all? { |id| id.match?(/\A[1-9][0-9]*\z/) }
       raise Error, "无效的发布产物目录标识"
     end
     [".native-ios-artifacts", project_key(env: env), *identifiers, kind].reduce(home) do |parent, name|
@@ -322,11 +309,6 @@ module NativeIOSRelease
     unless archive_command(password, "-xOf", zip)
       raise Error, "无法用 MATCH_PASSWORD 解密 ZIP"
     end
-  end
-
-  def capture_store_screenshots!
-    require_relative "native_ios_screenshots"
-    NativeIOSScreenshots.run!
   end
 
   def build_settings(config)

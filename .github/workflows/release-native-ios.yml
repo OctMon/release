@@ -16,18 +16,6 @@ on:
         description: '打包并上传 TestFlight'
         type: boolean
         default: true
-      generate_screenshots:
-        description: '生成 iPhone 和 iPad 商店截图'
-        type: boolean
-        default: false
-      generate_duo_screenshots:
-        description: '生成 iPhone Duo 内屏商店截图'
-        type: boolean
-        default: false
-      screenshot_probe:
-        description: '只验证 iPhone 单图截图（不发布 TestFlight）'
-        type: boolean
-        default: false
       testflight_external_group:
         description: 'TestFlight 外部测试组名称或 ID'
         type: string
@@ -37,6 +25,7 @@ on:
         description: 'TestFlight 外测说明'
         type: string
         required: false
+        default: '修复已知问题，优化使用体验。'
 
 permissions:
   contents: read
@@ -68,15 +57,14 @@ jobs:
         env:
           NATIVE_PROJECT: ${{ inputs.project }}
           NATIVE_BRANCH: ${{ inputs.branch }}
-          NATIVE_RUN_RELEASE: ${{ inputs.build_and_upload && !inputs.screenshot_probe }}
-          NATIVE_RUN_SCREENSHOTS: ${{ inputs.generate_screenshots || inputs.generate_duo_screenshots || inputs.screenshot_probe }}
+          NATIVE_RUN_RELEASE: ${{ inputs.build_and_upload }}
           TARGET_REPO: ${{ secrets[format('{0}_IOS_REPO', inputs.project)] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
 
   release:
     name: Build and distribute iOS
     needs: prepare
-    if: ${{ inputs.build_and_upload && !inputs.screenshot_probe }}
+    if: ${{ inputs.build_and_upload }}
     runs-on: xcode-27
     timeout-minutes: 75
     env:
@@ -181,87 +169,18 @@ jobs:
               "$IPA_STATUS" "$ARTIFACT_STATUS" "$VERSION_STATUS" "$UPLOAD_STATUS" "$DISTRIBUTION_STATUS"
           } >> "$GITHUB_STEP_SUMMARY"
 
-  screenshots:
-    name: ${{ matrix.target == 'duo' && 'Generate iPhone Duo screenshots' || (inputs.screenshot_probe && 'Verify iPhone screenshot capture' || 'Generate iPhone and iPad screenshots') }}
-    needs: prepare
-    if: ${{ inputs.generate_screenshots || inputs.generate_duo_screenshots || inputs.screenshot_probe }}
-    strategy:
-      fail-fast: false
-      matrix:
-        target: ${{ fromJSON((inputs.generate_screenshots || inputs.screenshot_probe) && inputs.generate_duo_screenshots && '["standard","duo"]' || (inputs.generate_duo_screenshots && '["duo"]' || '["standard"]')) }}
-    runs-on: xcode-27
-    timeout-minutes: 60
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      NATIVE_PROJECT: ${{ inputs.project }}
-      NATIVE_SOURCE_BRANCH: ${{ needs.prepare.outputs.source_branch }}
-      NATIVE_SOURCE_SHA: ${{ needs.prepare.outputs.source_sha }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-
-      - name: Verify Xcode 27.2 simulator SDK
-        shell: bash
-        run: |
-          set -euo pipefail
-          xcode_version="$(xcodebuild -version)"
-          test "${xcode_version%%$'\n'*}" = "Xcode 27.2" || { echo "Expected Xcode 27.2"; exit 1; }
-          test "$(xcrun --sdk iphonesimulator --show-sdk-version)" = "27.2"
-
-      - uses: ruby/setup-ruby@v1
-        with:
-          ruby-version: '3.4'
-          bundler-cache: true
-
-      - name: Checkout pinned app source for screenshots
-        run: |
-          ruby -r ./fastlane/lib/native_ios_release -e 'NativeIOSRelease.checkout!(release: false)'
-        env:
-          TARGET_REPO: ${{ secrets[format('{0}_IOS_REPO', inputs.project)] }}
-          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
-
-      - name: Capture and encrypt App Store screenshots
-        id: capture
-        run: ruby -r ./fastlane/lib/native_ios_release -e 'NativeIOSRelease.capture_store_screenshots!'
-        env:
-          MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
-          NATIVE_SCREENSHOT_PROBE: ${{ matrix.target == 'standard' && inputs.screenshot_probe }}
-          NATIVE_SCREENSHOT_TARGET: ${{ matrix.target }}
-
-      - name: Upload encrypted screenshot ZIP
-        if: ${{ !cancelled() && steps.capture.outputs.zip_path != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.capture.outputs.artifact_name }}-${{ github.run_attempt }}
-          path: ${{ steps.capture.outputs.zip_path }}
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Upload encrypted screenshot diagnostics
-        if: ${{ failure() && steps.capture.outputs.diagnostics_zip_path != '' }}
-        uses: actions/upload-artifact@v4
-        with:
-          name: screenshot-diagnostics-${{ matrix.target }}-${{ github.run_attempt }}
-          path: ${{ steps.capture.outputs.diagnostics_zip_path }}
-          include-hidden-files: true
-          if-no-files-found: error
-          retention-days: 14
-
   summary:
     name: Summarize selected actions
     if: ${{ always() }}
-    needs: [prepare, release, screenshots]
+    needs: [prepare, release]
     runs-on: xcode-27
     timeout-minutes: 5
     env:
       PREPARE_STATUS: ${{ needs.prepare.result }}
       RELEASE_STATUS: ${{ needs.release.result }}
-      SCREENSHOT_STATUS: ${{ needs.screenshots.result }}
     steps:
       - name: Report job outcomes
         shell: bash
         run: |
-          printf '### 原生 iOS 任务\n\n- 源码准备：%s\n- TestFlight 发布：%s\n- 商店截图：%s\n' \
-            "$PREPARE_STATUS" "$RELEASE_STATUS" "$SCREENSHOT_STATUS" >> "$GITHUB_STEP_SUMMARY"
+          printf '### 原生 iOS 任务\n\n- 源码准备：%s\n- TestFlight 发布：%s\n' \
+            "$PREPARE_STATUS" "$RELEASE_STATUS" >> "$GITHUB_STEP_SUMMARY"
