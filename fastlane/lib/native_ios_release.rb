@@ -168,42 +168,9 @@ module NativeIOSRelease
     with_git_ssh(repo, label: label) { |git_env| yield repo, git_env }
   end
 
-  def prepare!
-    raise Error, "请选择打包并上传 TestFlight" unless ENV["NATIVE_RUN_RELEASE"] == "true"
-
-    name = requested_branch
-    with_source_ssh do |repo, git_env|
-      if name.nil?
-        head = capture!("git", "ls-remote", "--symref", "--exit-code", repo, "HEAD", env: git_env,
-                        error: "无法解析源码仓库默认分支")
-        name, sha = default_branch_pin(head)
-      else
-        ref = "refs/heads/#{name}"
-        entry = capture!("git", "ls-remote", "--exit-code", "--refs", repo, ref, env: git_env,
-                         error: "无法解析所选源码分支")
-        sha = entry.lines.map(&:split).find { |_, candidate| candidate == ref }&.first
-      end
-      outputs(source_branch: name, source_sha: validate_sha!(sha))
-    end
-  end
-
-  def default_branch_pin(output)
-    lines = output.lines.map(&:split)
-    head = lines.find { |kind, ref, target| kind == "ref:" && ref&.start_with?("refs/heads/") && target == "HEAD" }
-    raise Error, "源码仓库未公开默认分支" unless head
-
-    [validate_branch!(head[1].delete_prefix("refs/heads/")), lines.find { |_, ref| ref == "HEAD" }&.first]
-  end
-
-  def validate_sha!(sha)
-    raise Error, "无效的源码提交 SHA" unless sha.to_s.match?(/\A[0-9a-f]{40}\z/)
-
-    sha
-  end
-
   def checkout!
-    pin = ENV.fetch("NATIVE_SOURCE_SHA", "").strip
-    name = pin.empty? ? requested_branch : validate_branch!(required("NATIVE_SOURCE_BRANCH"))
+    changelog
+    name = requested_branch
     branch_arguments = name ? ["--branch", name] : []
     with_source_ssh do |repo, git_env|
       capture!("git", "clone", "--single-branch", *branch_arguments, "--", repo, source_dir, env: git_env,
@@ -212,103 +179,8 @@ module NativeIOSRelease
     actual = source_branch
     raise Error, "检出的源码分支与输入不一致" if name && actual != name
 
-    unless pin.empty?
-      validate_sha!(pin)
-      git!("merge-base", "--is-ancestor", pin, "HEAD", error: "固定提交已不在源码分支历史中，请重新触发工作流")
-      git!("checkout", "-B", actual, pin, error: "无法检出固定源码提交")
-    end
     puts "源码 #{actual} @ #{git!('rev-parse', 'HEAD')}"
     project
-  end
-
-  def private_artifact_dir(kind, home: Dir.home, env: ENV)
-    identifiers = %w[GITHUB_RUN_ID GITHUB_RUN_ATTEMPT].map { |name| required(name, env: env) }
-    unless kind == "release" && identifiers.all? { |id| id.match?(/\A[1-9][0-9]*\z/) }
-      raise Error, "无效的发布产物目录标识"
-    end
-    [".native-ios-artifacts", project_key(env: env), *identifiers, kind].reduce(home) do |parent, name|
-      directory = File.join(parent, name)
-      begin
-        Dir.mkdir(directory, 0o700)
-      rescue Errno::EEXIST
-        stat = File.lstat(directory)
-        unless stat.directory? && stat.uid == Process.uid && (stat.mode & 0o777) == 0o700
-          raise Error, "发布机的产物目录必须属于 Runner 账户、权限为 700，且不能是符号链接"
-        end
-      end
-      directory
-    end
-  end
-
-  def save_release_artifacts!
-    password = archive_password!
-    ENV.delete("MATCH_PASSWORD")
-    zip = package_release!(metadata, private_artifact_dir("release"), password)
-    outputs(zip_path: zip)
-    puts "IPA 和 dSYM 已加密保存为 release.zip"
-  end
-
-  def package_release!(build, directory, password)
-    ipa, dsym = build.values_at("ipa", "dsym")
-    unless ipa&.end_with?(".ipa") && dsym&.end_with?(".dSYM.zip") &&
-           File.file?(ipa) && File.file?(dsym)
-      raise Error, "生成 release.zip 需要已构建的 IPA 和 dSYM 压缩包"
-    end
-
-    output = File.join(directory, "release.zip")
-    Dir.mktmpdir(".release-", directory) do |staging|
-      zip = File.join(staging, "release.zip")
-      encrypt_zip!(zip, password, ipa, dsym)
-      File.chmod(0o600, zip)
-      File.rename(zip, output)
-    end
-    output
-  end
-
-  def archive_password!(env: ENV)
-    password = env["MATCH_PASSWORD"].to_s
-    if password.strip.empty? || password.bytesize > 255 || password.match?(/[\0\r\n]/)
-      raise Error, "加密 ZIP 需要配置非空、单行且不超过 255 字节的 MATCH_PASSWORD"
-    end
-
-    password
-  end
-
-  def archive_command(password, *arguments)
-    # Without a controlling terminal macOS bsdtar reads its prompt from stdin.
-    IO.pipe do |input, writer|
-      writer.write("#{password}\n")
-      writer.close
-      pid = Process.fork do
-        Process.setsid
-        exec({ "MATCH_PASSWORD" => nil }, "/usr/bin/tar", *arguments, in: input, out: File::NULL, err: File::NULL)
-      end
-      child = Process.detach(pid)
-      unless child.join(120)
-        # The archiver starts a new session to read the passphrase from stdin.
-        begin
-          Process.kill("KILL", -pid)
-        rescue Errno::ESRCH
-          nil
-        end
-        child.join
-        raise Error, "AES-256 ZIP 工具超时（120s）"
-      end
-      child.value.success?
-    end
-  end
-
-  def encrypt_zip!(zip, password, *sources)
-    entries = sources.flat_map { |source| ["-C", File.dirname(File.expand_path(source)), "./#{File.basename(source)}"] }
-    yield "开始 AES-256 加密" if block_given?
-    unless archive_command(password, "-a", "-cf", zip, "--options", "zip:encryption=aes256",
-                           "--no-mac-metadata", *entries)
-      raise Error, "无法生成 AES-256 ZIP"
-    end
-    yield "开始验证加密 ZIP 能否解包" if block_given?
-    unless archive_command(password, "-xOf", zip)
-      raise Error, "无法用 MATCH_PASSWORD 解密 ZIP"
-    end
   end
 
   def build_settings(config)
