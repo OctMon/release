@@ -18,12 +18,13 @@ on:
         required: true
         default: '外部'
       testflight_changelog:
-        description: 'TestFlight 外测说明'
+        description: 'TestFlight 外测说明，留空使用默认文案'
         type: string
         required: false
         default: '修复已知问题，优化使用体验。'
 
 permissions:
+  actions: read
   contents: read
 
 concurrency:
@@ -41,6 +42,7 @@ jobs:
       NATIVE_BRANCH: ${{ inputs.branch }}
       NATIVE_CHANGELOG: ${{ inputs.testflight_changelog }}
       TESTFLIGHT_EXTERNAL_GROUP: ${{ inputs.testflight_external_group }}
+      NATIVE_ARTIFACT_NAME: ${{ inputs.project }}-native-ios-${{ github.run_id }}
       FASTLANE_SKIP_UPDATE_CHECK: '1'
 
     steps:
@@ -48,7 +50,47 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Find the verified IPA from a previous attempt
+        id: recovery
+        if: github.run_attempt > 1
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const run = { ...context.repo, run_id: context.runId };
+            const name = process.env.NATIVE_ARTIFACT_NAME;
+            const artifacts = await github.paginate(github.rest.actions.listWorkflowRunArtifacts, { ...run, name });
+            const jobs = await github.paginate(github.rest.actions.listJobsForWorkflowRun, { ...run, filter: 'all' });
+            const stepSucceeded = name => jobs.some(job =>
+              job.name === 'Build and distribute iOS' &&
+              job.steps?.some(step => step.name === name && step.conclusion === 'success')
+            );
+
+            const artifact = artifacts.find(item => item.name === name && !item.expired);
+            if (artifact) {
+              core.setOutput('artifact_id', artifact.id);
+              core.setOutput('artifact_url', `${process.env.GITHUB_SERVER_URL}/${process.env.GITHUB_REPOSITORY}/actions/runs/${context.runId}/artifacts/${artifact.id}`);
+              core.setOutput('uploaded', stepSucceeded('Upload IPA to TestFlight'));
+              return;
+            }
+
+            // An attempt may have failed before saving an IPA. Only then is it safe to build again.
+            if (artifacts.some(item => item.name === name) || stepSucceeded('Save IPA and dSYM')) {
+              core.setFailed('之前已保存的发布产物已过期或被删除，无法续跑此构建。');
+            }
+
+      - name: Download the original IPA and release metadata
+        id: download
+        if: steps.recovery.outputs.artifact_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          artifact-ids: ${{ steps.recovery.outputs.artifact_id }}
+          merge-multiple: true
+          github-token: ${{ github.token }}
+          run-id: ${{ github.run_id }}
+          path: ${{ runner.temp }}/native-ios-output
+
       - name: Verify Xcode and iOS SDK
+        if: steps.recovery.outputs.artifact_id == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -65,13 +107,17 @@ jobs:
           bundler-cache: true
 
       - name: Checkout native app source
-        run: bundle exec ruby -r ./fastlane/lib/native_ios_release -e 'NativeIOSRelease.checkout!'
+        id: source
+        run: |
+          bundle exec ruby -r ./fastlane/lib/native_ios_release -e 'NativeIOSRelease.checkout!(resume: ENV["RESUME_BUILD"] == "true")'
         env:
+          RESUME_BUILD: ${{ steps.recovery.outputs.artifact_id != '' }}
           TARGET_REPO: ${{ secrets[format('{0}_IOS_REPO', inputs.project)] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
 
       - name: Build and verify signed IPA
         id: archive
+        if: steps.recovery.outputs.artifact_id == ''
         run: bundle exec fastlane ios build_native_testflight
         env:
           MATCH_PASSWORD: ${{ secrets.MATCH_PASSWORD }}
@@ -79,14 +125,33 @@ jobs:
 
       - name: Save IPA and dSYM
         id: artifact
+        if: steps.recovery.outputs.artifact_id == ''
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.archive.outputs.artifact_name }}
+          name: ${{ env.NATIVE_ARTIFACT_NAME }}
           path: |
             ${{ runner.temp }}/native-ios-output/*.ipa
             ${{ runner.temp }}/native-ios-output/*.dSYM.zip
+            ${{ runner.temp }}/native-ios-output/native-ios-build.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload IPA to TestFlight
+        id: upload
+        if: steps.recovery.outputs.uploaded != 'true'
+        run: bundle exec fastlane ios upload_native_testflight
+        env:
+          RESUME_BUILD: ${{ steps.recovery.outputs.artifact_id != '' }}
+
+      - name: Wait for Apple to process the uploaded build
+        id: processing
+        run: bundle exec fastlane ios wait_native_testflight
+
+      - name: Distribute this build to the external group
+        id: distribute
+        run: bundle exec fastlane ios distribute_native_testflight
+        env:
+          NATIVE_ASC_BUILD_ID: ${{ steps.processing.outputs.asc_build_id }}
 
       - name: Write build number back to the source branch
         id: writeback
@@ -95,35 +160,27 @@ jobs:
           TARGET_REPO: ${{ secrets[format('{0}_IOS_REPO', inputs.project)] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
 
-      - name: Upload IPA and wait for Apple processing
-        id: upload
-        run: bundle exec fastlane ios upload_native_testflight
-
-      - name: Distribute this build to the external group
-        id: distribute
-        run: bundle exec fastlane ios distribute_native_testflight
-
       - name: Summarize release
         if: always()
         shell: bash
         env:
-          IPA_STATUS: ${{ steps.archive.outcome }}
-          ARTIFACT_STATUS: ${{ steps.artifact.outcome }}
-          ARTIFACT_URL: ${{ steps.artifact.outputs.artifact-url }}
+          IPA_STATUS: ${{ steps.download.outcome == 'success' && 'reused' || steps.archive.outcome }}
+          ARTIFACT_STATUS: ${{ steps.download.outcome == 'success' && 'reused' || steps.artifact.outcome }}
+          ARTIFACT_URL: ${{ steps.recovery.outputs.artifact_url || steps.artifact.outputs.artifact-url }}
           VERSION_STATUS: ${{ steps.writeback.outcome }}
-          UPLOAD_STATUS: ${{ steps.upload.outcome }}
+          UPLOAD_STATUS: ${{ steps.processing.outcome == 'skipped' && steps.upload.outcome || steps.processing.outcome }}
           DISTRIBUTION_STATUS: ${{ steps.distribute.outputs.status || steps.distribute.outcome }}
-          SOURCE_BRANCH: ${{ steps.archive.outputs.branch }}
-          SOURCE_SHA: ${{ steps.archive.outputs.release_sha }}
-          VERSION: ${{ steps.archive.outputs.version }}
-          BUILD_NUMBER: ${{ steps.archive.outputs.build_number }}
+          SOURCE_BRANCH: ${{ steps.archive.outputs.branch || steps.source.outputs.branch }}
+          SOURCE_SHA: ${{ steps.archive.outputs.release_sha || steps.source.outputs.release_sha }}
+          VERSION: ${{ steps.archive.outputs.version || steps.source.outputs.version }}
+          BUILD_NUMBER: ${{ steps.archive.outputs.build_number || steps.source.outputs.build_number }}
         run: |
           {
             printf '### 原生 iOS 发布 · %s\n\n' "$NATIVE_PROJECT"
             if [[ -n "$VERSION" ]]; then
               printf '版本：%s（%s） · 分支：%s · 源码：%s\n\n' "$VERSION" "$BUILD_NUMBER" "$SOURCE_BRANCH" "$SOURCE_SHA"
             fi
-            printf -- '- 签名打包：%s\n- IPA 产物：%s\n- 源码构建号回写：%s\n- TestFlight 上传及处理：%s\n- 外部测试：%s\n' \
-              "$IPA_STATUS" "$ARTIFACT_STATUS" "$VERSION_STATUS" "$UPLOAD_STATUS" "$DISTRIBUTION_STATUS"
+            printf -- '- 签名打包：%s\n- IPA 产物：%s\n- TestFlight 上传及处理：%s\n- 外部测试：%s\n- 源码构建号回写：%s\n' \
+              "$IPA_STATUS" "$ARTIFACT_STATUS" "$UPLOAD_STATUS" "$DISTRIBUTION_STATUS" "$VERSION_STATUS"
             if [[ -n "$ARTIFACT_URL" ]]; then printf '\n[下载 IPA 和 dSYM](%s)\n' "$ARTIFACT_URL"; fi
           } >> "$GITHUB_STEP_SUMMARY"

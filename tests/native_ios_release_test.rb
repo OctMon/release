@@ -51,12 +51,56 @@ class NativeIOSReleaseTest < Minitest::Test
     assert Release.writeback_needed?("source", "source", "built")
     refute Release.writeback_needed?("built", "source", "built")
     refute Release.writeback_needed?("source", "source", "source")
+    refute Release.writeback_needed?("new source", "source", "built", release_on_branch: true)
     assert_raises(Release::Error) { Release.writeback_needed?("new source", "source", "built") }
   end
 
-  def test_testing_notes_are_required
+  def test_blank_testing_notes_use_the_workflow_default
+    default = workflow_inputs.fetch("testflight_changelog").fetch("default")
+
     assert_equal "曲尾优化", Release.changelog(env: { "NATIVE_CHANGELOG" => " 曲尾优化 \n" })
-    assert_raises(Release::Error) { Release.changelog(env: { "NATIVE_CHANGELOG" => " \n " }) }
+    assert_equal default, Release.changelog(env: { "NATIVE_CHANGELOG" => " \n " })
+    assert_equal default, Release.changelog(env: {})
+  end
+
+  def test_workflow_defaults_to_the_external_group
+    input = workflow_inputs.fetch("testflight_external_group")
+
+    assert_equal true, input.fetch("required")
+    assert_equal "外部", input.fetch("default")
+  end
+
+  def test_retry_checks_for_the_exact_delivery_even_before_a_build_record_exists
+    queries = []
+    client = Object.new
+    client.define_singleton_method(:get_build_uploads) do |app_id:, filter:, limit:|
+      queries << [app_id, filter, limit]
+      filter.fetch(:cfBundleShortVersionString) == "1.2" ? [Object.new] : []
+    end
+
+    assert Release.uploaded_to_testflight?(client, "app-id", { "version" => "1.2.0", "build_number" => 12 })
+    assert_equal %w[1.2.0 1.2], queries.map { |_, filter, _| filter.fetch(:cfBundleShortVersionString) }
+    assert_equal ["app-id", { cfBundleShortVersionString: "1.2", cfBundleVersion: "12",
+                              platform: "IOS", state: "PROCESSING,COMPLETE" }, 1], queries.last
+    refute Release.uploaded_to_testflight?(client, "app-id", { "version" => "1.2.3", "build_number" => 12 })
+  end
+
+  def test_saved_ipa_is_resolved_in_the_current_runners_output_directory
+    old_temp = ENV["RUNNER_TEMP"]
+    Dir.mktmpdir do |directory|
+      ENV["RUNNER_TEMP"] = directory
+      FileUtils.mkdir_p(Release.output_dir)
+      ipa = File.join(Release.output_dir, "tinglan.ipa")
+      File.write(ipa, "")
+      File.write(Release.metadata_path, JSON.generate({ "ipa" => "tinglan.ipa" }))
+
+      assert_equal ipa, Release.build_ipa(Release.metadata)
+      assert_raises(Release::Error) { Release.build_ipa({ "ipa" => "/old-runner/tinglan.ipa" }) }
+      File.unlink(ipa)
+      assert_raises(Release::Error) { Release.build_ipa(Release.metadata) }
+    end
+  ensure
+    ENV["RUNNER_TEMP"] = old_temp
   end
 
   def test_group_matches_the_app_and_is_external
@@ -124,6 +168,12 @@ class NativeIOSReleaseTest < Minitest::Test
   end
 
   private
+
+  def workflow_inputs
+    workflow = YAML.safe_load_file(File.expand_path("../.github/workflows/release-native-ios.yml", __dir__))
+    triggers = workflow.fetch("on") { workflow.fetch(true) } # Psych may read `on` as a YAML 1.1 boolean.
+    triggers.fetch("workflow_dispatch").fetch("inputs")
+  end
 
   def with_host_config(key: Base64.strict_encode64(OpenSSL::PKey::EC.generate("prime256v1").private_to_pem))
     Dir.mktmpdir("native-ios-test-") do |root|

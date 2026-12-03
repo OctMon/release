@@ -7,6 +7,7 @@ require "json"
 require "open3"
 require "openssl"
 require "shellwords"
+require "time"
 require "tmpdir"
 require "yaml"
 
@@ -15,6 +16,8 @@ module NativeIOSRelease
 
   CONFIG_PATH = ".github/native-ios.yml"
   SSH_HOSTS = %w[codeup.aliyun.com github.com].freeze
+  DEFAULT_CHANGELOG = "修复已知问题，优化使用体验。"
+  SUMMARY_FIELDS = %w[branch release_sha version build_number].freeze
 
   module_function
 
@@ -111,7 +114,8 @@ module NativeIOSRelease
   end
 
   def changelog(env: ENV)
-    required("NATIVE_CHANGELOG", env: env)
+    notes = env["NATIVE_CHANGELOG"].to_s.strip
+    notes.empty? ? DEFAULT_CHANGELOG : notes
   end
 
   def source_dir
@@ -168,9 +172,10 @@ module NativeIOSRelease
     with_git_ssh(repo, label: label) { |git_env| yield repo, git_env }
   end
 
-  def checkout!
-    changelog
-    name = requested_branch
+  def checkout!(resume: false)
+    required("TESTFLIGHT_EXTERNAL_GROUP") unless resume
+    saved = metadata if resume
+    name = saved ? validate_branch!(saved.fetch("branch")) : requested_branch
     branch_arguments = name ? ["--branch", name] : []
     with_source_ssh do |repo, git_env|
       capture!("git", "clone", "--single-branch", *branch_arguments, "--", repo, source_dir, env: git_env,
@@ -178,6 +183,15 @@ module NativeIOSRelease
     end
     actual = source_branch
     raise Error, "检出的源码分支与输入不一致" if name && actual != name
+
+    if saved
+      source_sha = saved.fetch("source_sha")
+      raise Error, "原构建的源码提交无效" unless source_sha.match?(/\A[0-9a-f]{40}\z/)
+
+      git!("checkout", "--detach", source_sha, error: "无法检出原构建使用的源码提交")
+      build_ipa(saved)
+      outputs(saved.slice(*SUMMARY_FIELDS))
+    end
 
     puts "源码 #{actual} @ #{git!('rev-parse', 'HEAD')}"
     project
@@ -211,6 +225,20 @@ module NativeIOSRelease
     end
 
     [current.to_i, uploaded.to_i + 1].max
+  end
+
+  def uploaded_to_testflight?(client, app_id, build)
+    version = build.fetch("version").split(".").map(&:to_i)
+    versions = [version.join(".")]
+    versions << "#{versions.first}.0" if version.size == 2
+    versions << version.first(2).join(".") if version.size == 3 && version.last.zero?
+
+    # Apple can still be processing a delivery before its Build record is visible.
+    versions.any? do |candidate|
+      filter = { cfBundleShortVersionString: candidate, cfBundleVersion: build.fetch("build_number").to_s,
+                 platform: "IOS", state: "PROCESSING,COMPLETE" }
+      client.get_build_uploads(app_id: app_id, filter: filter, limit: 1).first
+    end
   end
 
   def external_group!(app, selector)
@@ -294,43 +322,55 @@ module NativeIOSRelease
     File.binwrite(path, contents) unless contents == original
   end
 
-  def commit_version!(config, version, build_number)
+  def commit_version!(config, version, build_number, committed_at:)
     path = File.join(config.fetch("project"), "project.pbxproj")
     original = git!("rev-parse", "HEAD")
     write_build_number(config, build_number)
     if git!("diff", "--name-only", "--", path) != ""
       git!("add", "--", path)
+      # A retry can recreate the same commit from the original source and saved timestamp.
+      dates = { "GIT_AUTHOR_DATE" => committed_at, "GIT_COMMITTER_DATE" => committed_at }
       git!("-c", "user.name=github-actions[bot]", "-c", "user.email=41898282+github-actions[bot]@users.noreply.github.com",
-           "commit", "-m", "release: #{version} build: #{build_number}", "--", path)
+           "-c", "commit.gpgSign=false", "commit", "-m", "release: #{version} build: #{build_number}", "--", path, env: dates)
     end
     [original, git!("rev-parse", "HEAD")]
   end
 
-  def writeback_needed?(remote, source, release)
-    return false if remote == release
-    raise Error, "源码分支已前进，请重新触发发布" unless remote == source
+  def writeback_needed?(remote, source, release, release_on_branch: false)
+    return false if remote == release || release_on_branch
+    raise Error, "源码分支已前进，无法自动回写已发布的构建号" unless remote == source
 
     true
   end
 
   def push_version!
     result = metadata
-    name = source_branch
-    unless result.fetch("branch") == name && result.fetch("release_sha") == git!("rev-parse", "HEAD")
+    name = validate_branch!(result.fetch("branch"))
+    source = result.fetch("source_sha")
+    release = result.fetch("release_sha")
+    head = git!("rev-parse", "HEAD")
+    unless [source, release].include?(head)
       raise Error, "打包所用源码与待回写的提交不一致"
     end
 
     ref = "refs/heads/#{name}"
     with_source_ssh do |repo, git_env|
-      remote = git!("ls-remote", "--exit-code", "--refs", repo, ref, env: git_env, error: "无法读取源码分支 #{name}")
-      sha = remote.split.first
-      if writeback_needed?(sha, result.fetch("source_sha"), result.fetch("release_sha"))
-        # A normal fast-forward push also rejects a concurrent update after ls-remote.
-        git!("push", repo, "#{result.fetch('release_sha')}:#{ref}", env: git_env,
-             error: "构建号回写失败，请检查分支写权限或重新触发发布")
+      git!("fetch", "--no-tags", repo, ref, env: git_env, error: "无法读取源码分支 #{name}")
+      remote = git!("rev-parse", "FETCH_HEAD")
+      release_on_branch = remote != source && remote != release &&
+                          system("git", "-C", source_dir, "merge-base", "--is-ancestor", release, remote, err: File::NULL)
+      if writeback_needed?(remote, source, release, release_on_branch: release_on_branch)
+        if head == source
+          _, head = commit_version!(project, result.fetch("version"), result.fetch("build_number"),
+                                    committed_at: result.fetch("committed_at"))
+        end
+        raise Error, "重新生成的构建号提交与原构建不一致" unless head == release
+
+        git!("push", repo, "#{release}:#{ref}", env: git_env,
+             error: "构建号回写失败，请检查分支写权限及远端提交")
       end
     end
-    puts "源码构建号已确认：#{name} @ #{result.fetch('release_sha')}"
+    puts "源码构建号已确认：#{name} @ #{release}"
   end
 
   def plist(path)
@@ -365,11 +405,23 @@ module NativeIOSRelease
   end
 
   def metadata_path
-    File.join(required("RUNNER_TEMP"), "native-ios-build.json")
+    File.join(output_dir, "native-ios-build.json")
   end
 
   def metadata
     JSON.parse(File.read(metadata_path))
+  rescue Errno::ENOENT, JSON::ParserError
+    raise Error, "原生 iOS 发布产物缺少有效的构建元数据", cause: nil
+  end
+
+  def build_ipa(build)
+    filename = build.fetch("ipa")
+    path = File.join(output_dir, File.basename(filename))
+    unless filename == File.basename(filename) && File.extname(path) == ".ipa" && File.file?(path)
+      raise Error, "找不到当前构建对应的 IPA"
+    end
+
+    path
   end
 
   def outputs(values)
