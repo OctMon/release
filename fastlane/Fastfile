@@ -493,23 +493,29 @@ platform :android do
       skip_upload_screenshots: true,
       skip_upload_changelogs: true
     }
+    submit_for_review = ENV["SUBMIT_FOR_REVIEW"] == "true"
     begin
-      upload_to_play_store(**upload_options)
-    rescue FastlaneCore::Interface::FastlaneError => error
-      raise unless error.message.include?("Only releases with status draft may be created on draft app")
-
-      UI.important("Google Play requires a draft release for this app. Retrying the production upload as a draft.")
       upload_to_play_store(
         **upload_options,
-        release_status: "draft",
-        # Supply retries the same edit without the query parameter if Play rejects it.
-        rescue_changes_not_sent_for_review: true
+        release_status: submit_for_review ? "completed" : "draft",
+        changes_not_sent_for_review: !submit_for_review,
+        # Never let Supply silently switch to the opposite review mode when committing.
+        rescue_changes_not_sent_for_review: false
       )
-      message = "Google Play production versionCode #{version} was saved as a draft. Complete the first release submission in Play Console."
-      UI.important(message)
-      if ENV["GITHUB_STEP_SUMMARY"]
-        File.open(ENV.fetch("GITHUB_STEP_SUMMARY"), "a") { |file| file.puts("\n#{message}") }
-      end
+    rescue FastlaneCore::Interface::FastlaneError => error
+      raise unless submit_for_review && error.message.include?("Only releases with status draft may be created on draft app")
+
+      UI.user_error!("Google Play only accepts drafts for this app. Run with submit_for_review unchecked, then finish submission in Play Console.")
+    end
+
+    message = if submit_for_review
+                "Google Play production versionCode #{version} was submitted for review."
+              else
+                "Google Play production versionCode #{version} was saved as a draft. Submit it manually in Play Console when ready."
+              end
+    UI.important(message)
+    if ENV["GITHUB_STEP_SUMMARY"]
+      File.open(ENV.fetch("GITHUB_STEP_SUMMARY"), "a") { |file| file.puts("\n#{message}") }
     end
   end
 
