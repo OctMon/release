@@ -15,21 +15,25 @@ on:
       taku_version:
         description: 'HXTakuAdapter：auto 将补丁号 +1，或填写具体版本（如 1.5.4）用于发布或补发'
         type: string
+        default: 'auto'
       tobid_version:
         description: 'HXToBidAdapter：auto 将补丁号 +1，或填写具体版本（如 1.5.4）用于发布或补发'
         type: string
+        default: 'auto'
       tobid_new_version:
         description: 'HXToBidAdapterNew：auto 将补丁号 +1，或填写具体版本（如 1.0.3）用于发布或补发'
         type: string
+        default: 'auto'
       gm_version:
         description: 'HXGMAdapter：auto 将补丁号 +1，或填写具体版本（如 1.0.4）用于发布或补发'
         type: string
+        default: 'auto'
       target:
-        description: 'both：双发；specs：仅 Gitee Specs'
+        description: 'specs 仅发布到 Gitee Specs，both 同时发布到 Gitee Specs 和 CocoaPods Trunk'
         type: choice
         required: true
-        default: both
-        options: [both, specs]
+        default: specs
+        options: [specs, both]
       dry_run:
         description: '只准备版本和校验，不提交、不创建 tag、不推送、不发布'
         type: boolean

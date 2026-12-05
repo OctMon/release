@@ -34,7 +34,7 @@ module SDKRelease
       batch = %w[all adapters].include?(project)
       raise Error, "未知项目: #{project}" unless batch || PROJECTS.key?(project)
 
-      @target = options[:target] || env.fetch("POD_TARGET", "both")
+      @target = options[:target] || env.fetch("POD_TARGET", "specs")
       raise Error, "target 必须为 both 或 specs" unless %w[both specs].include?(@target)
 
       dry = options.fetch(:dry_run) { env.fetch("SDK_DRY_RUN", "true") }

@@ -155,7 +155,7 @@ class SDKReleaseTest < Minitest::Test
   end
 
   def request(**options)
-    SDKRelease::Request.new({ project: "HXGMAdapter", version: VERSION, hx_sdk_version: SDK_VERSION }.merge(options), {})
+    SDKRelease::Request.new({ project: "HXGMAdapter", version: VERSION, hx_sdk_version: SDK_VERSION, target: "both" }.merge(options), {})
   end
 
   def runner(req = request, registry: nil, trunk_confirmation: ->(*) { nil }, cdn_ready: ->(*) { true }, sleeper: ->(_) {})
@@ -180,7 +180,7 @@ class SDKReleaseTest < Minitest::Test
 
   def test_defaults_and_independent_versions
     assert request.dry_run
-    assert_equal "both", request.target
+    assert_equal "specs", request(target: nil).target
     env = SDKRelease::PROJECTS.values.to_h { |_, key| [key, VERSION] }.merge("SDK_PROJECT" => "all")
     assert_equal SDKRelease::PROJECTS.keys, SDKRelease::Request.new({}, env).versions.keys
     env.delete("GM_VERSION")
@@ -214,11 +214,13 @@ class SDKReleaseTest < Minitest::Test
     assert @commands.calls.any? { |c| c.include?("refs/tags/#{SDK_VERSION}") }
   end
 
-  def test_specs_only_never_contacts_trunk
+  def test_default_target_publishes_to_specs_without_contacting_trunk_or_requiring_a_token
+    @env.delete("COCOAPODS_TRUNK_TOKEN")
     registry = ->(*) { flunk "Specs-only must not query Trunk" }
-    capture_io { runner(request(target: "specs", dry_run: false), registry: registry).run }
+    capture_io { runner(request(target: nil, dry_run: false), registry: registry, trunk_confirmation: registry).run }
     assert_equal ["specs"], results.map { |r| r.fetch("stage") }
     assert_equal ["published"], results.map { |r| r.fetch("status") }
+    refute @commands.calls.any? { |args| args[0..4] == %w[bundle exec pod trunk push] }
   end
 
   def test_partial_success_is_failed_and_preserves_each_target_status
@@ -425,7 +427,7 @@ class SDKReleaseTest < Minitest::Test
 
   def batch_request
     env = SDKRelease::PROJECTS.values.to_h { |_, key| [key, VERSION] }.merge("SDK_PROJECT" => "all")
-    SDKRelease::Request.new({}, env)
+    SDKRelease::Request.new({ target: "both" }, env)
   end
 
   def test_batch_builds_core_first_and_lints_adapters_with_the_new_core
@@ -462,7 +464,7 @@ class SDKReleaseTest < Minitest::Test
     @commands.remote_tags[project_repo("HXSDK")] = %w[5.2.9 5.2.10 5.2.11 5.2.12 9.0.0-beta.1 v9.0.0]
     @commands.extra_specs.concat(%w[5.2.9 5.2.10 9.0.0 9.0.0-beta.1].map { |version| @commands.spec("HXSDK", version) })
     @env["GITHUB_STEP_SUMMARY"] = File.join(@dir, "summary.md")
-    req = SDKRelease::Request.new({ project: "adapters", taku_version: VERSION, gm_version: "auto", dry_run: false }, {})
+    req = SDKRelease::Request.new({ project: "adapters", taku_version: VERSION, gm_version: "auto", target: "both", dry_run: false }, {})
     lookups = []
     trunk = lambda do |name, version|
       lookups << [name, version]
@@ -489,7 +491,7 @@ class SDKReleaseTest < Minitest::Test
   def test_specs_only_uses_latest_tag_published_to_gitee_without_querying_trunk
     @commands.remote_tags[project_repo("HXSDK")] = %w[5.2.11 5.3.0]
     @commands.extra_specs << @commands.spec("HXSDK", "5.3.0")
-    req = request(hx_sdk_version: nil, target: "specs")
+    req = request(hx_sdk_version: nil, target: nil)
     trunk = ->(*) { flunk "Specs-only must not query Trunk" }
 
     capture_io { runner(req, registry: trunk, trunk_confirmation: trunk).run }
@@ -535,7 +537,7 @@ class SDKReleaseTest < Minitest::Test
 
   def test_adapters_batch_skips_missing_version_and_releases_the_three_selected_adapters
     env = { "SDK_PROJECT" => "adapters", "HXSDK_VERSION" => SDK_VERSION, "SDK_DRY_RUN" => "false",
-            "TAKU_VERSION" => "auto", "TOBID_VERSION" => VERSION, "TOBID_NEW_VERSION" => "auto", "GM_VERSION" => "" }
+            "POD_TARGET" => "both", "TAKU_VERSION" => "auto", "TOBID_VERSION" => VERSION, "TOBID_NEW_VERSION" => "auto", "GM_VERSION" => "" }
     req = SDKRelease::Request.new({}, env)
     assert_equal SDK_VERSION, req.sdk_version
     @commands.remote_tags[project_repo("HXTakuAdapter")] = ["1.5.4"]
@@ -573,8 +575,8 @@ class SDKReleaseTest < Minitest::Test
     output, = capture_io { runner(req).run }
 
     assert_includes output, "HXGMAdapter 自动升版：1.5.10"
-    assert_equal %w[1.5.10 1.5.10], results.map { |row| row.fetch("version") }
-    assert_equal %w[dry_run dry_run], results.map { |row| row.fetch("status") }
+    assert_equal ["1.5.10"], results.map { |row| row.fetch("version") }
+    assert_equal ["dry_run"], results.map { |row| row.fetch("status") }
     assert_includes File.read(@env.fetch("GITHUB_STEP_SUMMARY")), "| HXGMAdapter | 1.5.10 | specs | dry_run |"
     assert_no_git_writes
     refute @commands.calls.any? { |args| args.include?("push") }
@@ -587,8 +589,8 @@ class SDKReleaseTest < Minitest::Test
     capture_io { runner(req).run }
 
     active = results.select { |row| row.fetch("status") == "dry_run" }
-    assert_equal %w[HXSDK HXSDK HXGMAdapter HXGMAdapter], active.map { |row| row.fetch("project") }
-    assert_equal [SDK_VERSION, SDK_VERSION, "2.10.11", "2.10.11"], active.map { |row| row.fetch("version") }
+    assert_equal %w[HXSDK HXGMAdapter], active.map { |row| row.fetch("project") }
+    assert_equal [SDK_VERSION, "2.10.11"], active.map { |row| row.fetch("version") }
     assert_no_git_writes
   end
 
@@ -768,7 +770,7 @@ class SDKReleaseTest < Minitest::Test
 
   def test_trunk_push_clones_specs_only_while_sdk_is_missing_from_cdn
     versions = SDKRelease::PROJECTS.values.to_h { |_, key| [key, VERSION] }.merge("HXSDK_VERSION" => SDK_VERSION)
-    req = SDKRelease::Request.new({ project: "all", dry_run: false }, versions)
+    req = SDKRelease::Request.new({ project: "all", target: "both", dry_run: false }, versions)
     lookups = []
     cdn_ready = lambda do |name, version|
       lookups << [name, version]
@@ -786,7 +788,7 @@ class SDKReleaseTest < Minitest::Test
 
   def test_all_mode_blocks_adapters_after_partial_core_publication
     @commands.fail_target = "trunk"
-    req = SDKRelease::Request.new({ project: "all", dry_run: false }, SDKRelease::PROJECTS.values.to_h { |_, key| [key, VERSION] })
+    req = SDKRelease::Request.new({ project: "all", target: "both", dry_run: false }, SDKRelease::PROJECTS.values.to_h { |_, key| [key, VERSION] })
     capture_io { assert_raises(SDKRelease::Error) { runner(req).run } }
     assert_equal ["published", "failed", *Array.new(4, "blocked")], results.map { |r| r.fetch("status") }
     assert_empty @commands.examples_at_update
@@ -798,7 +800,7 @@ class SDKReleaseTest < Minitest::Test
     capture_io { assert_raises(SDKRelease::Error) { runner(SDKRelease::Request.new({}, env)).run } }
     assert_equal ["HXTakuAdapter", "HXToBidAdapter", "HXToBidAdapterNew", "HXGMAdapter"], results.map { |r| r.fetch("project") }.uniq
     assert_equal 1, results.count { |r| r["status"] == "failed" }
-    assert_equal 6, results.count { |r| r["status"] == "dry_run" }
+    assert_equal 3, results.count { |r| r["status"] == "dry_run" }
     assert_no_git_writes
   end
 
