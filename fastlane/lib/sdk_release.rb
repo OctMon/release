@@ -129,7 +129,7 @@ module SDKRelease
   # Only a 404 means the requested resource is missing.
   def self.fetch_https(url, redirects = 5)
     uri = URI(url)
-    raise Error, "无效的 Specs HTTPS 地址" unless uri.scheme == "https"
+    raise Error, "无效的发布索引 HTTPS 地址" unless uri.scheme == "https"
 
     response = Net::HTTP.start(uri.host, uri.port, use_ssl: true, open_timeout: 20, read_timeout: 30) do |http|
       http.get(uri.request_uri)
@@ -138,15 +138,15 @@ module SDKRelease
     when Net::HTTPSuccess then response.body
     when Net::HTTPNotFound then nil
     when Net::HTTPRedirection
-      raise Error, "Specs 重定向过多" if redirects.zero?
+      raise Error, "发布索引重定向过多" if redirects.zero?
 
       fetch_https(URI.join(url, response.fetch("location")).to_s, redirects - 1)
     else
-      raise Error, "查询 CocoaPods 发布索引失败: HTTP #{response.code}"
+      raise Error, "查询发布索引失败 (#{uri.host}#{uri.path}): HTTP #{response.code}"
     end
   end
 
-  private_class_method :fetch_remote_spec, :fetch_https
+  private_class_method :fetch_remote_spec
 
   def self.assert_same_spec!(expected, actual)
     raise Error, "已发布的同名版本内容不同，禁止覆盖" unless expected == actual
