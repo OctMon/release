@@ -4,25 +4,25 @@ on:
   workflow_dispatch:
     inputs:
       project:
-        description: 'adapters：仅发布已填版本的适配器；all：发布 HXSDK 和已填版本的适配器'
+        description: 'adapters 仅发布所选适配器，all 同时发布 HXSDK。批量发布时留空跳过，单独发布适配器时留空自动升版'
         type: choice
         required: true
         options: [HXSDK, HXTakuAdapter, HXToBidAdapter, HXToBidAdapterNew, HXGMAdapter, adapters, all]
       hx_sdk_version:
-        description: 'HXSDK tag，例如 5.2.11；适配器模式引用已发布版本'
+        description: '发布 HXSDK 或 all 时填写 HXSDK tag（如 5.2.11）。仅发布适配器时留空使用最新已发布版本，也可指定版本补发'
         type: string
-        required: true
+        required: false
       taku_version:
-        description: 'HXTakuAdapter 新版本 / 重跑 tag，例如 1.5.4'
+        description: 'HXTakuAdapter：auto 将补丁号 +1，或填写具体版本（如 1.5.4）用于发布或补发'
         type: string
       tobid_version:
-        description: 'HXToBidAdapter 新版本 / 重跑 tag，例如 1.5.4'
+        description: 'HXToBidAdapter：auto 将补丁号 +1，或填写具体版本（如 1.5.4）用于发布或补发'
         type: string
       tobid_new_version:
-        description: 'HXToBidAdapterNew 新版本 / 重跑 tag，例如 1.0.3'
+        description: 'HXToBidAdapterNew：auto 将补丁号 +1，或填写具体版本（如 1.0.3）用于发布或补发'
         type: string
       gm_version:
-        description: 'HXGMAdapter 新版本 / 重跑 tag，例如 1.0.4'
+        description: 'HXGMAdapter：auto 将补丁号 +1，或填写具体版本（如 1.0.4）用于发布或补发'
         type: string
       target:
         description: 'both：双发；specs：仅 Gitee Specs'

@@ -13,8 +13,8 @@ class SDKReleaseTest < Minitest::Test
     attr_accessor :existing_tag, :provenance, :fail_target, :wrong_version, :existing_spec, :wrong_runtime,
                   :sdk_version, :core_selected, :sdk_published, :missing_sdk_tag, :main_version,
                   :tag_dependency, :fail_lint, :fail_push, :fail_resolve, :sdk_index_spec,
-                  :sdk_tag_version, :missing_lock, :trunk_push_error, :specs_clone_failures
-    attr_reader :examples_at_update
+                  :sdk_tag_version, :missing_lock, :trunk_push_error, :specs_clone_failures, :fail_tag_listing_for
+    attr_reader :examples_at_update, :remote_tags, :extra_specs
 
     def initialize(env)
       @env, @calls = env, []
@@ -24,6 +24,8 @@ class SDKReleaseTest < Minitest::Test
       @main_version = "1.0.0"
       @roots = {}
       @examples_at_update = []
+      @remote_tags = {}
+      @extra_specs = []
     end
 
     def run(*args, chdir: nil)
@@ -54,8 +56,10 @@ class SDKReleaseTest < Minitest::Test
           FileUtils.mkdir_p(File.join(destination, example))
           File.write(File.join(destination, example, "Podfile"), "source 'https://cdn.cocoapods.org/'\ntarget 'Example' do\n  pod '#{name}', :path => '../../old-name'\n  pod 'HXSDK/UBiX', '~> 5.2.9'\nend\n")
         end
-      elsif args.first == "git" && args.include?("fetch") && missing_sdk_tag && @roots[args[2]] == "HXSDK"
-        raise SDKRelease::Error, "missing SDK tag"
+      elsif args.first == "git" && args.include?("fetch") && @roots[args[2]] == "HXSDK"
+        raise SDKRelease::Error, "missing SDK tag" if missing_sdk_tag
+
+        SDKRelease.update_version(File.join(args[2], "HXSDK.podspec"), sdk_tag_version || args.last.delete_prefix("refs/tags/"))
       elsif args.first == "git" && args.include?("push") && fail_push
         raise SDKRelease::Error, "atomic push rejected"
       elsif args.first == "bash"
@@ -81,6 +85,12 @@ class SDKReleaseTest < Minitest::Test
 
     def capture(*args, chdir: nil)
       @calls << args
+      if args[0..3] == %w[git ls-remote --tags --refs]
+        repo = args.last
+        raise SDKRelease::Error, "git tag lookup failed" if repo == fail_tag_listing_for
+
+        return remote_tags.fetch(repo, []).map { |tag| "#{'b' * 40}\trefs/tags/#{tag}" }.join("\n")
+      end
       if args[0..4] == %w[bundle exec pod repo add]
         @specs = File.join(@env.fetch("CP_HOME_DIR"), "repos", args[5])
         raise SDKRelease::Error, "destination already exists" if File.exist?(@specs)
@@ -92,6 +102,7 @@ class SDKReleaseTest < Minitest::Test
         end
         install_spec(sdk_index_spec || spec("HXSDK", sdk_version)) if sdk_published && !core_selected
         install_spec(existing_spec) if existing_spec
+        extra_specs.each { |spec| install_spec(spec) }
         return "Cloning spec repo"
       end
       if args[0..4] == %w[bundle exec pod ipc spec]
@@ -148,7 +159,7 @@ class SDKReleaseTest < Minitest::Test
   end
 
   def runner(req = request, registry: nil, trunk_confirmation: ->(*) { nil }, cdn_ready: ->(*) { true }, sleeper: ->(_) {})
-    @commands.sdk_version = req.sdk_version
+    @commands.sdk_version = req.sdk_version || SDK_VERSION
     @commands.core_selected = req.versions.key?("HXSDK")
     registry ||= ->(name, version) { @commands.spec(name, version) if name == "HXSDK" && !@commands.core_selected }
     SDKRelease::Runner.new(req, commands: @commands, env: @env, registry: registry,
@@ -157,6 +168,10 @@ class SDKReleaseTest < Minitest::Test
 
   def results
     JSON.parse(File.read(File.join(@env.fetch("SDK_OUTPUT_DIR"), "results.json")))
+  end
+
+  def project_repo(name = "HXGMAdapter")
+    "https://gitee.com/#{SDKRelease::PROJECTS.fetch(name).first}.git"
   end
 
   def spec(name = "HXGMAdapter")
@@ -432,38 +447,207 @@ class SDKReleaseTest < Minitest::Test
     refute @commands.calls.any? { |c| c.first == "git" && (c & %w[add commit tag push]).any? }
   end
 
-  def test_adapter_requires_an_explicit_sdk_version
-    assert_raises(SDKRelease::Error) { request(hx_sdk_version: nil) }
+  def test_adapter_defaults_to_latest_but_core_publish_requires_a_version
+    assert_nil request(hx_sdk_version: nil).sdk_version
+    assert_nil request(hx_sdk_version: "").sdk_version
     assert_raises(SDKRelease::Error) { request(hx_sdk_version: "v5.2.11") }
     assert_equal SDK_VERSION, request.sdk_version
+    %w[HXSDK all].each do |project|
+      assert_raises(SDKRelease::Error) { SDKRelease::Request.new({ project: project }, {}) }
+      assert_equal SDK_VERSION, SDKRelease::Request.new({ project: project, hx_sdk_version: SDK_VERSION }, {}).sdk_version
+    end
+  end
+
+  def test_adapters_share_the_latest_hxsdk_published_to_both_targets
+    @commands.remote_tags[project_repo("HXSDK")] = %w[5.2.9 5.2.10 5.2.11 5.2.12 9.0.0-beta.1 v9.0.0]
+    @commands.extra_specs.concat(%w[5.2.9 5.2.10 9.0.0 9.0.0-beta.1].map { |version| @commands.spec("HXSDK", version) })
+    @env["GITHUB_STEP_SUMMARY"] = File.join(@dir, "summary.md")
+    req = SDKRelease::Request.new({ project: "adapters", taku_version: VERSION, gm_version: "auto", dry_run: false }, {})
+    lookups = []
+    trunk = lambda do |name, version|
+      lookups << [name, version]
+      @commands.spec(name, version) unless version == SDK_VERSION
+    end
+    cdn_lookups = []
+    cdn_ready = ->(name, version) { cdn_lookups << [name, version]; true }
+
+    output, = capture_io { runner(req, trunk_confirmation: trunk, cdn_ready: cdn_ready).run }
+
+    assert_includes output, "适配器引用 HXSDK 5.2.10"
+    assert_includes File.read(@env.fetch("GITHUB_STEP_SUMMARY")), "HXSDK 依赖版本 `5.2.10`"
+    assert_equal [["HXSDK", SDK_VERSION], ["HXSDK", "5.2.10"]], lookups
+    assert_equal [["HXSDK", "5.2.10"]], cdn_lookups
+    assert_equal ["refs/tags/5.2.10"], @commands.calls.select { |args| args.include?("fetch") }.map(&:last)
+    published = results.select { |row| row.fetch("status") == "published" }
+    assert_equal ["HXTakuAdapter", "HXGMAdapter"], published.map { |row| row.fetch("project") }.uniq
+    assert_equal ["5.2.10"], published.map { |row| row.fetch("sdk_version") }.uniq
+    commits = @commands.calls.select { |args| args.first == "git" && args.include?("commit") }
+    assert_equal 2, commits.count { |args| args.last.include?("HXSDK-Dependency-Tag: 5.2.10") }
+    assert_equal 2, @commands.examples_at_update.count { |podfile| podfile.include?("~> 5.2.10") }
+  end
+
+  def test_specs_only_uses_latest_tag_published_to_gitee_without_querying_trunk
+    @commands.remote_tags[project_repo("HXSDK")] = %w[5.2.11 5.3.0]
+    @commands.extra_specs << @commands.spec("HXSDK", "5.3.0")
+    req = request(hx_sdk_version: nil, target: "specs")
+    trunk = ->(*) { flunk "Specs-only must not query Trunk" }
+
+    capture_io { runner(req, registry: trunk, trunk_confirmation: trunk).run }
+
+    assert_equal [["specs", "5.3.0", "dry_run"]], results.map { |row| row.values_at("stage", "sdk_version", "status") }
+    assert_no_git_writes
+  end
+
+  def test_latest_sdk_is_required_on_all_selected_targets_before_preparing_adapters
+    @commands.remote_tags[project_repo("HXSDK")] = [SDK_VERSION]
+
+    capture_io { assert_raises(SDKRelease::Error) { runner(request(hx_sdk_version: nil)).run } }
+
+    assert_includes results.first.fetch("message"), "找不到已发布到 Specs 和 Trunk"
+    assert_equal "blocked", results.last.fetch("status")
+    assert_empty @commands.examples_at_update
+    assert_no_git_writes
+  end
+
+  def test_latest_sdk_lookup_aborts_on_trunk_error_or_inconsistent_spec
+    @commands.remote_tags[project_repo("HXSDK")] = %w[5.2.10 5.2.11]
+    @commands.extra_specs << @commands.spec("HXSDK", "5.2.10")
+    trunk_error = ->(*) { raise SDKRelease::Error, "Trunk HTTP 503" }
+    inconsistent = ->(name, version) { @commands.spec(name, version).merge("summary" => "different") }
+
+    [[trunk_error, "Trunk HTTP 503"], [inconsistent, "禁止覆盖"]].each do |trunk, message|
+      capture_io { assert_raises(SDKRelease::Error) { runner(request(hx_sdk_version: nil), trunk_confirmation: trunk).run } }
+      assert_includes results.first.fetch("message"), message
+    end
+    assert_empty @commands.examples_at_update
+    assert_no_git_writes
+  end
+
+  def test_explicit_sdk_is_used_for_retries_even_when_cdn_has_not_indexed_it
+    @commands.remote_tags[project_repo("HXSDK")] = %w[5.2.11 5.3.0]
+    trunk = ->(name, version) { @commands.spec(name, version) if name == "HXSDK" }
+
+    capture_io { runner(request, registry: ->(*) { nil }, trunk_confirmation: trunk).run }
+
+    assert_equal [SDK_VERSION], results.map { |row| row.fetch("sdk_version") }.uniq
+    refute @commands.calls.any? { |args| args[0..1] == %w[git ls-remote] }
   end
 
   def test_adapters_batch_skips_missing_version_and_releases_the_three_selected_adapters
     env = { "SDK_PROJECT" => "adapters", "HXSDK_VERSION" => SDK_VERSION, "SDK_DRY_RUN" => "false",
-            "TAKU_VERSION" => VERSION, "TOBID_VERSION" => VERSION, "TOBID_NEW_VERSION" => VERSION, "GM_VERSION" => "" }
+            "TAKU_VERSION" => "auto", "TOBID_VERSION" => VERSION, "TOBID_NEW_VERSION" => "auto", "GM_VERSION" => "" }
     req = SDKRelease::Request.new({}, env)
     assert_equal SDK_VERSION, req.sdk_version
+    @commands.remote_tags[project_repo("HXTakuAdapter")] = ["1.5.4"]
+    @commands.remote_tags[project_repo("HXToBidAdapterNew")] = ["2.5.9"]
 
     capture_io { runner(req).run }
 
     pushes = @commands.calls.select { |args| args[0..4] == %w[bundle exec pod trunk push] }
     assert_equal %w[HXTakuAdapter.podspec HXToBidAdapter.podspec HXToBidAdapterNew.podspec], pushes.map { |args| args[5] }
-    assert_equal 6, results.count { |row| row.fetch("status") == "published" }
+    published = results.select { |row| row.fetch("status") == "published" }
+    assert_equal %w[1.5.5 1.5.5 1.2.3 1.2.3 2.5.10 2.5.10], published.map { |row| row.fetch("version") }
+    assert_equal [project_repo("HXTakuAdapter"), project_repo("HXToBidAdapterNew")],
+                 @commands.calls.select { |args| args[0..1] == %w[git ls-remote] }.map(&:last)
     assert_equal [{ "project" => "HXGMAdapter", "version" => "-", "stage" => "prepare",
                     "status" => "skipped", "message" => "未填写适配器版本" }], results.select { |row| row.fetch("project") == "HXGMAdapter" }
     refute @commands.calls.flatten.any? { |arg| arg.include?("hxgm-adapter-ios") }
   end
 
-  def test_adapter_batch_rejects_empty_selection_invalid_version_and_missing_sdk_tag
+  def test_adapter_batch_rejects_empty_selection_and_invalid_versions
     env = { "SDK_PROJECT" => "adapters", "HXSDK_VERSION" => SDK_VERSION }
     assert_includes assert_raises(SDKRelease::Error) { SDKRelease::Request.new({}, env) }.message, "至少填写一个适配器版本"
     assert_includes assert_raises(SDKRelease::Error) {
       SDKRelease::Request.new({}, env.merge("TAKU_VERSION" => VERSION, "GM_VERSION" => "v1.2.3"))
     }.message, "GM_VERSION"
-    assert_includes assert_raises(SDKRelease::Error) {
-      SDKRelease::Request.new({}, env.merge("TAKU_VERSION" => VERSION, "HXSDK_VERSION" => ""))
-    }.message, "必须填写 HXSDK tag"
-    assert_includes assert_raises(SDKRelease::Error) { request(version: "") }.message, "GM_VERSION"
+    assert_includes assert_raises(SDKRelease::Error) { request(project: "HXSDK", version: "auto") }.message, "HXSDK_VERSION"
+    assert_includes assert_raises(SDKRelease::Error) { request(version: "auto", hx_sdk_version: "auto") }.message, "HXSDK tag"
+  end
+
+  def test_single_adapter_with_blank_input_dry_runs_the_next_main_patch
+    @commands.main_version = "1.5.9"
+    @commands.remote_tags[project_repo] = %w[1.5.8 v99.0.0 99.0.0-beta.1]
+    @env["GITHUB_STEP_SUMMARY"] = File.join(@dir, "summary.md")
+    req = SDKRelease::Request.new({}, "SDK_PROJECT" => "HXGMAdapter", "HXSDK_VERSION" => SDK_VERSION, "GM_VERSION" => "")
+
+    output, = capture_io { runner(req).run }
+
+    assert_includes output, "HXGMAdapter 自动升版：1.5.10"
+    assert_equal %w[1.5.10 1.5.10], results.map { |row| row.fetch("version") }
+    assert_equal %w[dry_run dry_run], results.map { |row| row.fetch("status") }
+    assert_includes File.read(@env.fetch("GITHUB_STEP_SUMMARY")), "| HXGMAdapter | 1.5.10 | specs | dry_run |"
+    assert_no_git_writes
+    refute @commands.calls.any? { |args| args.include?("push") }
+  end
+
+  def test_all_uses_the_numerically_highest_remote_tag_for_auto_after_core
+    @commands.remote_tags[project_repo] = %w[2.10.10 2.10.9 2.9.100 v99.0.0 99.0.0-rc.1]
+    req = SDKRelease::Request.new({}, "SDK_PROJECT" => "all", "HXSDK_VERSION" => SDK_VERSION, "GM_VERSION" => "auto")
+
+    capture_io { runner(req).run }
+
+    active = results.select { |row| row.fetch("status") == "dry_run" }
+    assert_equal %w[HXSDK HXSDK HXGMAdapter HXGMAdapter], active.map { |row| row.fetch("project") }
+    assert_equal [SDK_VERSION, SDK_VERSION, "2.10.11", "2.10.11"], active.map { |row| row.fetch("version") }
+    assert_no_git_writes
+  end
+
+  def test_auto_release_refuses_github_reruns_but_allows_dry_run_and_explicit_releases
+    env = { "SDK_PROJECT" => "HXGMAdapter", "HXSDK_VERSION" => SDK_VERSION, "SDK_DRY_RUN" => "false",
+            "GITHUB_RUN_ATTEMPT" => "2" }
+
+    error = assert_raises(SDKRelease::Error) { SDKRelease::Request.new({}, env) }
+    assert_includes error.message, "填写上次结果中的适配器和 HXSDK 版本补发"
+    assert SDKRelease::Request.new({}, env.merge("SDK_DRY_RUN" => "true", "GM_VERSION" => "auto")).dry_run
+    refute SDKRelease::Request.new({}, env.merge("GM_VERSION" => VERSION)).dry_run
+    refute SDKRelease::Request.new({}, env.merge("GITHUB_RUN_ATTEMPT" => "1")).dry_run
+  end
+
+  def test_auto_release_stops_on_tag_query_failure_and_batch_continues
+    @commands.fail_tag_listing_for = project_repo("HXTakuAdapter")
+    req = SDKRelease::Request.new({ project: "adapters", hx_sdk_version: SDK_VERSION, taku_version: "auto",
+                                    gm_version: VERSION, dry_run: false }, {})
+
+    capture_io { assert_raises(SDKRelease::Error) { runner(req).run } }
+
+    assert_equal({ "project" => "HXTakuAdapter", "version" => "-", "stage" => "prepare", "status" => "failed",
+                   "message" => "git tag lookup failed", "sdk_version" => SDK_VERSION }, results.first)
+    assert_equal ["HXGMAdapter"], results.select { |row| row.fetch("status") == "published" }.map { |row| row.fetch("project") }.uniq
+    assert_equal [project_repo.sub("https://gitee.com/", "git@gitee.com:")],
+                 @commands.calls.select { |args| args.include?("--atomic") }.map { |args| args.fetch(5) }
+  end
+
+  def test_auto_release_records_the_version_on_atomic_push_failure
+    @commands.fail_push = true
+    @commands.main_version = "1.5.9"
+
+    capture_io { assert_raises(SDKRelease::Error) { runner(request(version: "auto", dry_run: false)).run } }
+
+    assert_equal %w[1.5.10 push failed], results.first.values_at("version", "stage", "status")
+    push = @commands.calls.find { |args| args.include?("--atomic") }
+    assert_includes push, "refs/tags/1.5.10"
+    refute @commands.calls.any? { |args| args.first == "bundle" && args.include?("push") }
+  end
+
+  def test_partial_auto_release_can_be_retried_with_its_explicit_tag
+    @commands.main_version = "1.2.2"
+    @commands.fail_target = "trunk"
+    capture_io { assert_raises(SDKRelease::Error) { runner(request(version: "auto", dry_run: false)).run } }
+    assert_equal %w[published failed], results.map { |row| row.fetch("status") }
+    version = results.last.fetch("version")
+    assert_equal VERSION, version
+
+    @commands.existing_tag = ["HXGMAdapter"]
+    @commands.main_version = version
+    @commands.existing_spec = spec
+    @commands.fail_target = nil
+    @commands.calls.clear
+    capture_io { runner(request(version: version, dry_run: false)).run }
+
+    assert_equal %w[already_published published], results.map { |row| row.fetch("status") }
+    assert_equal [version, version], results.map { |row| row.fetch("version") }
+    refute @commands.calls.any? { |args| args[0..1] == %w[git ls-remote] }
+    assert_no_git_writes
   end
 
   def test_adapter_release_orders_resolution_lint_atomic_push_and_publication
