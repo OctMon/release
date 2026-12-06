@@ -7,7 +7,7 @@ on:
         description: '部署环境'
         required: true
         type: choice
-        options: [请选择, PW, LJ, DNT, LMT, HT, SP, CY]
+        options: [请选择, PW, LJ, DNT, LMT, HT, SP, CY, YYL]
       branch:
         description: '构建分支'
         required: true
@@ -75,6 +75,7 @@ jobs:
       HT_REPO: ${{ secrets.HT }}
       SP_REPO: ${{ secrets.SP }}
       CY_REPO: ${{ secrets.CY }}
+      YYL_REPO: ${{ secrets.YYL }}
 
     steps:
       - name: Validate environment input
@@ -94,6 +95,7 @@ jobs:
             HT)  REPO="$HT_REPO" ;;
             SP)  REPO="$SP_REPO" ;;
             CY)  REPO="$CY_REPO" ;;
+            YYL) REPO="$YYL_REPO" ;;
           esac
           if [ -z "$REPO" ]; then
             echo "Repository secret is empty for $SELECTED_ENVIRONMENT"
@@ -210,10 +212,14 @@ jobs:
         if: ${{ github.event.inputs.is_overseas == 'true' }}
         run: flutterfire --version
 
+      - name: Install Flutter dependencies
+        working-directory: ${{ env.TARGET_APP_DIR }}
+        run: flutter pub get
+
       - name: Set launcher icon
         working-directory: ${{ env.TARGET_APP_DIR }}
         run: |
-          if [ "$BUILD_FLAVOR" = "beta" ]; then
+          if [ "$BUILD_FLAVOR" = "beta" ] && [ -f icons/icon_beta.png ]; then
             echo "⚙️ 切换为 Beta 图标"
             yq -i '
               .flutter_launcher_icons.image_path = "icons/icon_beta.png" |
