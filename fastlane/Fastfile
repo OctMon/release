@@ -9,6 +9,7 @@ require "tempfile"
 require "timeout"
 require "uri"
 require_relative "lib/release_config"
+require_relative "lib/ios_signing_preflight"
 require_relative "lib/sdk_release"
 
 desc "Release HXSDK from a source tag and prepare adapter releases for its version"
@@ -347,8 +348,33 @@ platform :ios do
     commit = git_value(project_root, "rev-parse", "--short", "HEAD")
     api_key = app_store_connect_api_key_from(pubspec)
     signing_configs = ios.fetch("bundle_identifiers")
-    identifiers = signing_configs.map { |item| item.fetch("identifier") }
+    identifiers = IOSSigningPreflight.targets!(project_root, ios)
     match_config = ios.fetch("match")
+
+    IOSSigningPreflight.with_missing_profiles(match_config.fetch("git_url"), identifiers) do |missing|
+      unless missing.empty?
+        UI.message("缺少 App Store 描述文件：#{missing.join(', ')}；每个 Bundle ID 仅尝试创建一次")
+        Spaceship::ConnectAPI.token = Spaceship::ConnectAPI::Token.create(
+          key_id: pubspec.fetch("appstore_api_key"),
+          issuer_id: pubspec.fetch("appstore_api_issuer"),
+          key: Base64.strict_decode64(pubspec.fetch("appstore_base64_content"))
+        )
+        IOSSigningPreflight.ensure_missing!(
+          missing,
+          app_id_exists: ->(identifier) { Spaceship::ConnectAPI::BundleId.find(identifier) },
+          create_app_id: lambda do |identifier|
+            UI.message("注册 iOS App ID：#{identifier}")
+            Spaceship::ConnectAPI::BundleId.create(name: identifier.split(".").last,
+                                                   platform: "IOS", identifier: identifier)
+          end,
+          sync: lambda do |identifiers_to_create|
+            match(type: match_config.fetch("type"), readonly: false, app_identifier: identifiers_to_create,
+                  git_url: match_config.fetch("git_url"), username: ios.fetch("apple_id"),
+                  team_id: ios.fetch("team_id"), api_key: api_key)
+          end
+        )
+      end
+    end
 
     Dir.chdir(project_root) do
       command = CentralRelease.ios_flutter_command(
