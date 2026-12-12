@@ -75,6 +75,9 @@ jobs:
           ruby-version: '3.4'
           bundler-cache: true
 
+      - name: Show bundled CocoaPods version
+        run: bundle exec pod --version
+
       - name: Validate release inputs
         run: bundle exec ruby -r ./fastlane/lib/sdk_release -e 'SDKRelease::Request.new'
 
