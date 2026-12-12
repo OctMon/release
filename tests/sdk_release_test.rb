@@ -14,7 +14,7 @@ class SDKReleaseTest < Minitest::Test
                   :sdk_version, :core_selected, :sdk_published, :missing_sdk_tag, :main_version,
                   :tag_dependency, :fail_lint, :fail_push, :fail_resolve, :sdk_index_spec,
                   :sdk_tag_version, :missing_lock, :trunk_push_error, :specs_clone_failures, :fail_tag_listing_for
-    attr_reader :examples_at_update, :remote_tags, :extra_specs
+    attr_reader :examples_at_update, :remote_tags, :extra_specs, :download_attempts, :download_failures
 
     def initialize(env)
       @env, @calls = env, []
@@ -26,6 +26,8 @@ class SDKReleaseTest < Minitest::Test
       @examples_at_update = []
       @remote_tags = {}
       @extra_specs = []
+      @download_attempts = []
+      @download_failures = {}
     end
 
     def run(*args, chdir: nil)
@@ -83,7 +85,20 @@ class SDKReleaseTest < Minitest::Test
       true
     end
 
-    def capture(*args, chdir: nil)
+    def capture(*args, chdir: nil, env: {})
+      if args[0..3] == %w[bundle exec pod update] || args[0..4] == %w[bundle exec pod lib lint]
+        curl_config = env["CURL_HOME"] && File.read(File.join(env.fetch("CURL_HOME"), ".curlrc"))
+        step = args.fetch(3)
+        @download_attempts << [step, curl_config]
+        if (failure = download_failures[step]&.shift)
+          @calls << args
+          raise SDKRelease::Error, failure
+        end
+
+        run(*args, chdir: chdir)
+        return "Installed VendorDownload from https://example.invalid/private.zip"
+      end
+
       @calls << args
       if args[0..3] == %w[git ls-remote --tags --refs]
         repo = args.last
@@ -751,6 +766,74 @@ class SDKReleaseTest < Minitest::Test
       refute @commands.calls.any? { |c| c.include?("push") }
       @commands.public_send("#{setting}=", false)
     end
+  end
+
+  def test_download_is_retried_in_resolve_and_lint_before_release
+    @commands.download_failures["update"] = [download_error(92, "HTTP/2 stream was not closed cleanly")]
+    @commands.download_failures["lib"] = [download_error(18, "end of response with bytes missing")]
+    delays = []
+    sleeper = ->(delay) { delays << delay; assert_no_git_writes }
+
+    project = SDKRelease::AdapterRelease::EXAMPLES.keys.first
+    output, = capture_io { runner(request(project: project, target: "specs", dry_run: false), sleeper: sleeper).run }
+
+    assert_equal [5, 5], delays
+    assert_equal [["update", nil], ["update", "http1.1\n"], ["lib", nil], ["lib", "http1.1\n"]], @commands.download_attempts
+    assert_includes output, "resolve：依赖下载失败（curl 92）"
+    assert_includes output, "validate：依赖下载失败（curl 18）"
+    refute_match(/VendorDownload|example\.invalid/, output)
+    assert_equal ["published"], results.map { |result| result.fetch("status") }
+  end
+
+  def test_download_reports_last_error_after_three_attempts
+    @commands.download_failures["update"] = [download_error(92, "stream reset"), download_error(56, "Connection reset by peer"),
+                                               download_error(28, "Operation timed out")]
+    delays = []
+
+    output, = capture_io do
+      assert_raises(SDKRelease::Error) { runner(request(dry_run: false), sleeper: ->(delay) { delays << delay }).run }
+    end
+
+    assert_equal [5, 15], delays
+    assert_equal [["update", nil], ["update", "http1.1\n"], ["update", "http1.1\n"]], @commands.download_attempts
+    result = results.first
+    assert_equal %w[resolve failed], result.values_at("stage", "status")
+    assert_includes result.fetch("message"), "依赖下载失败（curl 28）（第 3 次）"
+    assert_includes output, result.fetch("message")
+    refute_match(/VendorDownload|example\.invalid/, output + result.fetch("message"))
+    assert_no_git_writes
+    refute @commands.calls.any? { |args| args.include?("push") }
+  end
+
+  def test_adapter_retry_stops_on_permanent_failures
+    failures = { "Could not find compatible versions for VendorDownload" => "CocoaPods 命令失败",
+                 download_error(22, "The requested URL returned error: 404") => "依赖下载失败（curl 22）" }
+    failures.each do |failure, message|
+      @commands.download_attempts.clear
+      @commands.download_failures["lib"] = [failure]
+      output, = capture_io do
+        assert_raises(SDKRelease::Error) { runner(request(dry_run: false), sleeper: ->(*) { flunk "unexpected retry" }).run }
+      end
+      assert_equal [["update", nil], ["lib", nil]], @commands.download_attempts
+      assert_includes results.first.fetch("message"), message
+      refute_match(/VendorDownload|example\.invalid/, output + results.first.fetch("message"))
+      assert_no_git_writes
+    end
+  end
+
+  def test_adapter_retry_stops_when_transient_failure_turns_permanent
+    @commands.download_failures["update"] = [download_error(92, "stream reset"), download_error(22, "HTTP 404")]
+    delays = []
+    capture_io do
+      assert_raises(SDKRelease::Error) { runner(request(dry_run: false), sleeper: ->(delay) { delays << delay }).run }
+    end
+    assert_equal [5], delays
+    assert_includes results.first.fetch("message"), "curl 22"
+    assert_no_git_writes
+  end
+
+  def download_error(code, detail)
+    "Downloading dependencies\nInstalling VendorDownload\n[!] Error installing VendorDownload\n[!] /usr/bin/curl https://example.invalid/private.zip\ncurl: (#{code}) #{detail}"
   end
 
   def test_rejected_git_push_prevents_pod_publication

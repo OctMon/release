@@ -85,9 +85,9 @@ module SDKRelease
       raise Error, "命令执行失败: #{args.first}" unless system(*args, **options)
     end
 
-    def capture(*args, chdir: nil)
+    def capture(*args, chdir: nil, env: {})
       options = chdir ? { chdir: chdir } : {}
-      output, status = Open3.capture2e(*args, **options)
+      output, status = Open3.capture2e(env, *args, **options)
       raise Error, "命令执行失败: #{args.first}\n#{output}" unless status.success?
 
       output.strip
@@ -161,6 +161,8 @@ module SDKRelease
   end
 
   class Runner
+    POD_DOWNLOAD_RETRY_DELAYS = [5, 15].freeze
+    TRANSIENT_CURL_CODES = %w[18 28 56 92].freeze
     SPECS_CLONE_DELAYS = [0, 5, 15].freeze
     TRANSIENT_SPECS_CLONE_ERROR = /(?:SSL connection timeout|Connection timed out|Operation timed out|Connection reset by peer|Failed to connect|Could not resolve host|returned error: (?:429|502|503|504))/i
     TRUNK_PUSH_ATTEMPTS = 3
@@ -366,7 +368,7 @@ module SDKRelease
       validate_adapter_dependency!(spec)
       example = File.join(root, AdapterRelease::EXAMPLES.fetch(name))
       @stage = "resolve"
-      resolve = -> { pod("update", name, "HXSDK", "--no-repo-update", chdir: example) }
+      resolve = -> { pod_with_download_retry("update", name, "HXSDK", "--no-repo-update", chdir: example) }
       if @preview_core
         puts "dry_run: 示例临时使用本次本地 HXSDK 产物，预览锁文件不会提交"
         AdapterRelease.with_preview_sdk(File.join(example, "Podfile"), File.dirname(@core_spec), &resolve)
@@ -384,6 +386,30 @@ module SDKRelease
         commit_release(root, name, version, paths, message)
       end
       root
+    end
+
+    def pod_with_download_retry(*args, chdir:)
+      command = ["bundle", "exec", "pod", *args]
+      attempt = 0
+      Dir.mktmpdir("sdk-release-curl-", @work) do |curl_home|
+        File.write(File.join(curl_home, ".curlrc"), "http1.1\n")
+        begin
+          env = attempt.zero? ? {} : { "CURL_HOME" => curl_home }
+          @commands.capture(*command, chdir: chdir, env: env)
+        rescue Error => e
+          code = e.message.scan(/\bcurl:\s*\((\d+)\)/).last&.first
+          reason = code ? "依赖下载失败（curl #{code}）" : "CocoaPods 命令失败"
+          details = "#{@stage}：#{reason}（第 #{attempt + 1} 次）"
+          delay = TRANSIENT_CURL_CODES.include?(code) ? POD_DOWNLOAD_RETRY_DELAYS[attempt] : nil
+          puts details
+          raise Error, details, cause: nil unless delay
+
+          puts "#{delay} 秒后用 HTTP/1.1 重试"
+          attempt += 1
+          @sleeper.call(delay)
+          retry
+        end
+      end
     end
 
     def next_adapter_version(repo, current_version)
@@ -465,7 +491,9 @@ module SDKRelease
     def lint(root, name)
       args = ["lib", "lint", "#{name}.podspec", "--allow-warnings", "--skip-import-validation", "--platforms=ios", "--sources=#{SPECS_URL},https://cdn.cocoapods.org/"]
       args << "--include-podspecs=#{@core_spec}" if @core_spec && name != "HXSDK"
-      pod(*args, chdir: root)
+      return pod(*args, chdir: root) if name == "HXSDK"
+
+      pod_with_download_retry(*args, chdir: root)
     end
 
     def publish(root, name, version, spec)
