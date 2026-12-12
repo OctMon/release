@@ -14,7 +14,7 @@ class SDKReleaseTest < Minitest::Test
                   :sdk_version, :core_selected, :sdk_published, :missing_sdk_tag, :main_version,
                   :tag_dependency, :fail_lint, :fail_push, :fail_resolve, :sdk_index_spec,
                   :sdk_tag_version, :missing_lock, :trunk_push_error, :specs_clone_failures, :fail_tag_listing_for
-    attr_reader :examples_at_update, :remote_tags, :extra_specs
+    attr_reader :examples_at_update, :remote_tags, :extra_specs, :streamed, :download_failures
 
     def initialize(env)
       @env, @calls = env, []
@@ -26,6 +26,20 @@ class SDKReleaseTest < Minitest::Test
       @examples_at_update = []
       @remote_tags = {}
       @extra_specs = []
+      @streamed = []
+      @download_failures = {}
+    end
+
+    def stream(*args, chdir:, env: {})
+      curl_config = env["CURL_HOME"] && File.read(File.join(env.fetch("CURL_HOME"), ".curlrc"))
+      step = args.fetch(3)
+      @streamed << [step, curl_config]
+      if (failure = download_failures[step]&.shift)
+        @calls << args
+        raise SDKRelease::Error, failure
+      end
+
+      run(*args, chdir: chdir)
     end
 
     def run(*args, chdir: nil)
@@ -751,6 +765,59 @@ class SDKReleaseTest < Minitest::Test
       refute @commands.calls.any? { |c| c.include?("push") }
       @commands.public_send("#{setting}=", false)
     end
+  end
+
+  def test_ads_cn_download_is_retried_in_resolve_and_lint_before_release
+    @commands.download_failures["update"] = [ads_cn_error(92, "HTTP/2 stream was not closed cleanly")]
+    @commands.download_failures["lib"] = [ads_cn_error(18, "end of response with bytes missing")]
+    delays = []
+    sleeper = ->(delay) { delays << delay; assert_no_git_writes }
+
+    output, = capture_io { runner(request(target: "specs", dry_run: false), sleeper: sleeper).run }
+
+    assert_equal [5, 5], delays
+    assert_equal [["update", nil], ["update", "http1.1\n"], ["lib", nil], ["lib", "http1.1\n"]], @commands.streamed
+    assert_includes output, "HXGMAdapter resolve：Ads-CN 下载失败"
+    assert_includes output, "HXGMAdapter validate：Ads-CN 下载失败"
+    assert_equal ["published"], results.map { |result| result.fetch("status") }
+  end
+
+  def test_ads_cn_download_reports_last_error_after_three_attempts
+    @commands.download_failures["update"] = [ads_cn_error(92, "stream reset"), ads_cn_error(56, "Connection reset by peer"),
+                                               ads_cn_error(28, "Operation timed out")]
+    delays = []
+
+    output, = capture_io do
+      assert_raises(SDKRelease::Error) { runner(request(dry_run: false), sleeper: ->(delay) { delays << delay }).run }
+    end
+
+    assert_equal [5, 15], delays
+    assert_equal [["update", nil], ["update", "http1.1\n"], ["update", "http1.1\n"]], @commands.streamed
+    result = results.first
+    assert_equal %w[HXGMAdapter resolve failed], result.values_at("project", "stage", "status")
+    assert_includes result.fetch("message"), "Ads-CN 下载失败（第 3 次）：curl: (28) Operation timed out"
+    assert_includes output, result.fetch("message")
+    assert_no_git_writes
+    refute @commands.calls.any? { |args| args.include?("push") }
+  end
+
+  def test_adapter_retry_ignores_permanent_failures_and_other_downloads
+    failures = ["Could not find compatible versions", ads_cn_error(22, "The requested URL returned error: 404"),
+                ads_cn_error(92, "HTTP/2 stream error").sub("Error installing Ads-CN", "Error installing OtherPod")]
+    failures.each do |failure|
+      @commands.streamed.clear
+      @commands.download_failures["lib"] = [failure]
+      capture_io do
+        assert_raises(SDKRelease::Error) { runner(request(dry_run: false), sleeper: ->(*) { flunk "unexpected retry" }).run }
+      end
+      assert_equal [["update", nil], ["lib", nil]], @commands.streamed
+      assert_equal failure, results.first.fetch("message")
+      assert_no_git_writes
+    end
+  end
+
+  def ads_cn_error(code, detail)
+    "Downloading dependencies\nInstalling Ads-CN (7.8.1.3)\n[!] Error installing Ads-CN\n[!] /usr/bin/curl -f -L\ncurl: (#{code}) #{detail}"
   end
 
   def test_rejected_git_push_prevents_pod_publication
