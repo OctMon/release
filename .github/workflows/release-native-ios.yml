@@ -7,7 +7,8 @@ on:
         description: '原生 iOS 项目'
         type: choice
         required: true
-        options: [tinglan]
+        default: ftm
+        options: [ftm]
       branch:
         description: '源码分支，留空使用项目默认分支'
         type: string
@@ -38,7 +39,6 @@ jobs:
     timeout-minutes: 75
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer
-      NATIVE_PROJECT: ${{ inputs.project }}
       NATIVE_BRANCH: ${{ inputs.branch }}
       NATIVE_CHANGELOG: ${{ inputs.testflight_changelog }}
       TESTFLIGHT_EXTERNAL_GROUP: ${{ inputs.testflight_external_group }}
@@ -49,6 +49,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Select native project
+        id: native_project
+        env:
+          PROJECT_ALIAS: ${{ inputs.project }}
+        run: bash scripts/select_native_project.sh "$PROJECT_ALIAS" ios
 
       - name: Find the verified IPA from a previous attempt
         id: recovery
@@ -112,7 +118,7 @@ jobs:
           bundle exec ruby -r ./fastlane/lib/native_ios_release -e 'NativeIOSRelease.checkout!(resume: ENV["RESUME_BUILD"] == "true")'
         env:
           RESUME_BUILD: ${{ steps.recovery.outputs.artifact_id != '' }}
-          TARGET_REPO: ${{ secrets[format('{0}_IOS_REPO', inputs.project)] }}
+          TARGET_REPO: ${{ secrets[steps.native_project.outputs.repo_secret] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
 
       - name: Build and verify signed IPA
@@ -157,7 +163,7 @@ jobs:
         id: writeback
         run: bundle exec ruby -r ./fastlane/lib/native_ios_release -e 'NativeIOSRelease.push_version!'
         env:
-          TARGET_REPO: ${{ secrets[format('{0}_IOS_REPO', inputs.project)] }}
+          TARGET_REPO: ${{ secrets[steps.native_project.outputs.repo_secret] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
 
       - name: Summarize release

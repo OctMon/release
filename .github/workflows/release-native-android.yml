@@ -7,8 +7,8 @@ on:
         description: '原生 Android 项目'
         type: choice
         required: true
-        default: tinglan
-        options: [tinglan]
+        default: ftm
+        options: [ftm]
       branch:
         description: '源码分支，留空使用项目默认分支'
         type: string
@@ -34,7 +34,6 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
-      NATIVE_ANDROID_PROJECT: ${{ inputs.project }}
       TARGET_APP_DIR: ${{ github.workspace }}/${{ inputs.project }}-android
       VERSION_CODE: ${{ github.run_number }}
       FASTLANE_SKIP_UPDATE_CHECK: '1'
@@ -44,6 +43,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Select native project
+        id: native_project
+        env:
+          PROJECT_ALIAS: ${{ inputs.project }}
+        run: bash scripts/select_native_project.sh "$PROJECT_ALIAS" android
+
       - uses: ruby/setup-ruby@v1
         with:
           ruby-version: '3.4'
@@ -52,7 +57,7 @@ jobs:
       - name: Checkout native app source
         id: source
         env:
-          TARGET_REPO: ${{ secrets[format('{0}_ANDROID_REPO', inputs.project)] }}
+          TARGET_REPO: ${{ secrets[steps.native_project.outputs.repo_secret] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           NATIVE_BRANCH: ${{ inputs.branch }}
         run: ruby -r ./fastlane/lib/native_android_release -e 'NativeAndroidRelease.checkout!'
@@ -150,7 +155,7 @@ jobs:
       - name: Write Android version code back to the source branch
         if: inputs.upload_production
         env:
-          TARGET_REPO: ${{ secrets[format('{0}_ANDROID_REPO', inputs.project)] }}
+          TARGET_REPO: ${{ secrets[steps.native_project.outputs.repo_secret] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
           SOURCE_BRANCH: ${{ steps.source.outputs.branch }}
           SOURCE_REVISION: ${{ steps.source.outputs.revision }}
