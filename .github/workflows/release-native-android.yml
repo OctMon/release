@@ -13,8 +13,12 @@ on:
         description: '源码分支，留空使用项目默认分支'
         type: string
         required: false
-      upload_production:
-        description: '上传 AAB 到 Google Play 正式轨道；关闭时只构建'
+      is_overseas:
+        description: '是否海外（海外必传 Google Play，普通渠道跳过 Google Play）'
+        default: true
+        type: boolean
+      upload_pgyer:
+        description: '上传 APK 到蒲公英'
         default: true
         type: boolean
       submit_for_review:
@@ -33,6 +37,9 @@ jobs:
   release:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      apk_name: ${{ steps.config.outputs.apk_name }}
+      channel: ${{ steps.config.outputs.channel }}
     env:
       TARGET_APP_DIR: ${{ github.workspace }}/${{ inputs.project }}-android
       VERSION_CODE: ${{ github.run_number }}
@@ -64,7 +71,27 @@ jobs:
 
       - name: Read the app release configuration
         id: config
-        run: ruby -r ./fastlane/lib/native_android_release -e 'NativeAndroidRelease.describe!'
+        env:
+          IS_OVERSEAS: ${{ inputs.is_overseas }}
+        run: |
+          ruby -r ./fastlane/lib/native_android_release <<'RUBY'
+          NativeAndroidRelease.describe!
+          root = ENV.fetch("TARGET_APP_DIR")
+          config = YAML.safe_load_file(File.join(root, NativeAndroidRelease::CONFIG_PATH))
+          overseas = ENV.fetch("IS_OVERSEAS") == "true"
+          channel = overseas ? config.fetch("overseas_app_channel", "overseas") : config["app_channel"]
+          abort "Source branch does not support the selected channel" unless channel == (overseas ? "overseas" : "official")
+          apk = NativeAndroidRelease.path_under(root, config.fetch("apk", "app/build/outputs/apk/release/app-release.apk"))
+          File.open(ENV.fetch("GITHUB_OUTPUT"), "a") do |file|
+            file.puts "channel=#{channel}", "apk=#{apk}", "apk_name=#{ENV.fetch('NATIVE_ANDROID_PROJECT')}-#{channel}-#{ENV.fetch('GITHUB_RUN_ID')}-#{ENV.fetch('GITHUB_RUN_ATTEMPT')}"
+          end
+          RUBY
+
+      - name: Check Pgyer upload configuration
+        if: inputs.upload_pgyer
+        env:
+          PGYER_API_KEY: ${{ secrets.PGYER_API_KEY }}
+        run: test -n "$PGYER_API_KEY" || { echo "::error::PGYER_API_KEY 未配置"; exit 1; }
 
       - uses: actions/setup-java@v4
         with:
@@ -88,6 +115,9 @@ jobs:
           sudo apt-get install -y ffmpeg
           python3 "$CATALOG_CHECK"
 
+      - name: Select Android channel
+        run: echo "ORG_GRADLE_PROJECT_appChannel=${{ steps.config.outputs.channel }}" >> "$GITHUB_ENV"
+
       - name: Run unit tests and Android lint
         working-directory: ${{ steps.config.outputs.project }}
         env:
@@ -96,24 +126,63 @@ jobs:
 
       - name: Resolve Android version code
         env:
-          UPLOAD_PRODUCTION: ${{ inputs.upload_production }}
+          UPLOAD_PRODUCTION: ${{ inputs.is_overseas }}
         run: bundle exec fastlane android resolve_native_version_code
 
       - name: Commit the Android version code in the build checkout
         id: release_source
-        if: inputs.upload_production
+        if: inputs.is_overseas
         env:
           SOURCE_REVISION: ${{ steps.source.outputs.revision }}
         run: ruby -r ./fastlane/lib/native_android_release -e 'NativeAndroidRelease.commit_version_code!'
 
-      - name: Build the signed Android App Bundle
+      - name: Build signed Android artifacts
         working-directory: ${{ steps.config.outputs.project }}
         env:
           MODULE: ${{ steps.config.outputs.module }}
           VERSION_CODE_PROPERTY: ${{ steps.config.outputs.version_code_property }}
-        run: ./gradlew "$MODULE:bundleRelease" "-P$VERSION_CODE_PROPERTY=$VERSION_CODE"
+          OVERSEAS: ${{ inputs.is_overseas }}
+          PGYER: ${{ inputs.upload_pgyer }}
+        run: |
+          tasks=()
+          if [[ "$OVERSEAS" == true ]]; then
+            tasks+=("$MODULE:bundleRelease")
+          else
+            echo "普通渠道，跳过 Google Play 上传及送审。" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          if [[ "$PGYER" == true || "$OVERSEAS" == false ]]; then
+            tasks+=("$MODULE:assembleRelease")
+          fi
+          ./gradlew "${tasks[@]}" "-P$VERSION_CODE_PROPERTY=$VERSION_CODE"
+
+      - name: Verify signed APK
+        if: inputs.upload_pgyer || !inputs.is_overseas
+        env:
+          APK: ${{ steps.config.outputs.apk }}
+          BUILD_TOOLS: ${{ steps.config.outputs.build_tools }}
+          PACKAGE_NAME: ${{ steps.config.outputs.package_name }}
+          BUNDLE_CHECK: ${{ steps.config.outputs.bundle_check }}
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/$BUILD_TOOLS"
+          "$tools/apksigner" verify "$APK"
+          package=$("$tools/aapt" dump badging "$APK" | grep '^package:')
+          [[ "$package" == "package: name='$PACKAGE_NAME' versionCode='$VERSION_CODE' "* ]]
+          if [[ -n "$BUNDLE_CHECK" ]]; then
+            python3 "$BUNDLE_CHECK" "$APK"
+          fi
+          echo "APK: $PACKAGE_NAME ($VERSION_CODE) · $ORG_GRADLE_PROJECT_appChannel" >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: inputs.upload_pgyer || !inputs.is_overseas
+        with:
+          name: ${{ steps.config.outputs.apk_name }}
+          path: ${{ steps.config.outputs.apk }}
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Verify and record the release artifact
+        if: inputs.is_overseas
         env:
           AAB: ${{ steps.config.outputs.bundle }}
           PACKAGE_NAME: ${{ steps.config.outputs.package_name }}
@@ -143,6 +212,7 @@ jobs:
           } | tee "$RUNNER_TEMP/native-android-release.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@v4
+        if: inputs.is_overseas
         with:
           name: ${{ inputs.project }}-aab-${{ github.run_number }}-${{ github.run_attempt }}
           path: |
@@ -153,7 +223,7 @@ jobs:
           retention-days: 30
 
       - name: Write Android version code back to the source branch
-        if: inputs.upload_production
+        if: inputs.is_overseas
         env:
           TARGET_REPO: ${{ secrets[steps.native_project.outputs.repo_secret] }}
           SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
@@ -163,7 +233,29 @@ jobs:
         run: ruby -r ./fastlane/lib/native_android_release -e 'NativeAndroidRelease.push_version_code!'
 
       - name: Upload to Google Play production
-        if: inputs.upload_production
+        if: inputs.is_overseas
         env:
           SUBMIT_FOR_REVIEW: ${{ inputs.submit_for_review }}
         run: bundle exec fastlane android upload_native_aab
+
+  pgyer:
+    needs: release
+    if: inputs.upload_pgyer
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.release.outputs.apk_name }}
+
+      - name: Upload signed APK to Pgyer
+        env:
+          PGYER_API_KEY: ${{ secrets.PGYER_API_KEY }}
+          CHANNEL: ${{ needs.release.outputs.channel }}
+        run: |
+          set -euo pipefail
+          response=$(curl --fail-with-body --silent --show-error \
+            -F "file=@app-release.apk" --form-string "_api_key=$PGYER_API_KEY" \
+            --form-string "buildUpdateDescription=Android · $CHANNEL" \
+            https://www.pgyer.com/apiv2/app/upload)
+          jq -er 'if .code == 0 then "蒲公英上传成功 · " + env.CHANNEL else error(.message) end' \
+            <<< "$response" >> "$GITHUB_STEP_SUMMARY"
